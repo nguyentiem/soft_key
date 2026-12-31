@@ -1,5 +1,6 @@
 /target/
 **/target/
+third_party/llama.cpp/
 
 # Android / Gradle
 android/build/

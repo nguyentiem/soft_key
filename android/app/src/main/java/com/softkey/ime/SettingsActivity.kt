@@ -66,6 +66,7 @@ class SettingsActivity : Activity() {
     private var livePreviewKeyboard: SoftKeyboardView? = null
     private var livePreviewTopBar: LinearLayout? = null
     private var livePreviewMic: TextView? = null
+    private var livePreviewTranslate: TextView? = null
     private var livePreviewSug1: TextView? = null
     private var livePreviewSug2: TextView? = null
     private var livePreviewEmoji: TextView? = null
@@ -256,6 +257,11 @@ class SettingsActivity : Activity() {
             textSize = 13f
             setPadding((10 * d).toInt(), (5 * d).toInt(), (10 * d).toInt(), (5 * d).toInt())
         }
+        val translate = TextView(this).apply {
+            text = "CC"
+            textSize = 12.5f
+            setPadding((9 * d).toInt(), (5 * d).toInt(), (9 * d).toInt(), (5 * d).toInt())
+        }
         val sug1 = TextView(this).apply {
             text = "xin chào"
             textSize = 13f
@@ -283,7 +289,8 @@ class SettingsActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { marginEnd = (endMargin * d).toInt() }
         }
-        topBar.addView(mic, pillLp(6))
+        topBar.addView(mic, pillLp(5))
+        topBar.addView(translate, pillLp(6))
         topBar.addView(sug1, pillLp(6))
         topBar.addView(sug2, pillLp(6))
         topBar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
@@ -292,6 +299,7 @@ class SettingsActivity : Activity() {
 
         livePreviewTopBar = topBar
         livePreviewMic = mic
+        livePreviewTranslate = translate
         livePreviewSug1 = sug1
         livePreviewSug2 = sug2
         livePreviewEmoji = emoji
@@ -333,6 +341,10 @@ class SettingsActivity : Activity() {
         livePreviewMic?.apply {
             setTextColor(kbPal.accentText)
             background = roundedBox(kbPal.accent, 0, 8 * d)
+        }
+        livePreviewTranslate?.apply {
+            setTextColor(topBtnText)
+            background = roundedBox(kbPal.keyFnBg, 0, 8 * d)
         }
         livePreviewSug1?.apply {
             setTextColor(topBtnText)

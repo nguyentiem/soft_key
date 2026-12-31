@@ -251,6 +251,14 @@ class SoftKeyPrefs(context: Context) {
         get() = prefs.getString("active_voice_lang", "vi") ?: "vi"
         set(v) = prefs.edit().putString("active_voice_lang", v).apply()
 
+    var translateSourceLang: String
+        get() = prefs.getString("rt_translate_src", "vi") ?: "vi"
+        set(v) = prefs.edit().putString("rt_translate_src", v).apply()
+
+    var translateAudioSource: Int
+        get() = prefs.getInt("rt_translate_audio_src", 0) // 0=MIC, 1=DEVICE, 2=BOTH
+        set(v) = prefs.edit().putInt("rt_translate_audio_src", v.coerceIn(0, 2)).apply()
+
     fun resolvedPalette(): OfficePalette {
         // Automatically harmonize boardBg, toolbarBg (TopBar), and keyFnBg (Shift/Backspace/Enter)
         // with the currently selected background preset!

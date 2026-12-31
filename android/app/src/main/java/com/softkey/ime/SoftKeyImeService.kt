@@ -45,12 +45,16 @@ class SoftKeyImeService : InputMethodService() {
     private lateinit var voicePreviewScroll: HorizontalScrollView
     private lateinit var voicePreviewText: TextView
     private lateinit var micBtn: TextView
+    private lateinit var translateBtn: TextView
     private lateinit var emojiBtn: TextView
     private lateinit var settingsBtn: TextView
     private lateinit var shieldBadge: TextView
     private lateinit var keyboardView: SoftKeyboardView
     private lateinit var emojiPanel: LinearLayout
+    private lateinit var translatePanel: RealtimeTranslatePanelView
+    private lateinit var translateController: RealtimeTranslateController
     private var emojiPanelVisible: Boolean = false
+    private var translatePanelVisible: Boolean = false
 
     private var isPasswordField: Boolean = false
     private var isLiveSpeechActive: Boolean = false
@@ -87,6 +91,18 @@ class SoftKeyImeService : InputMethodService() {
         enginePtr = RustBridge.nativeCreate()
         syncPrefsToRust()
 
+        translateController = RealtimeTranslateController(
+            context = this,
+            prefs = prefs,
+            listener = object : RealtimeTranslateController.Listener {
+                override fun onUiStateChanged(state: RealtimeTranslateController.UiState) {
+                    if (::translatePanel.isInitialized) {
+                        translatePanel.renderState(state)
+                    }
+                }
+            },
+        )
+
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.addPrimaryClipChangedListener(clipboardListener)
     }
@@ -95,6 +111,9 @@ class SoftKeyImeService : InputMethodService() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.removePrimaryClipChangedListener(clipboardListener)
         stopLiveSpeech(commitPending = false)
+        if (::translateController.isInitialized) {
+            translateController.destroy()
+        }
         if (enginePtr != 0L) {
             RustBridge.nativeDestroy(enginePtr)
             enginePtr = 0L
@@ -118,6 +137,7 @@ class SoftKeyImeService : InputMethodService() {
         }
 
         micBtn = makePill("🎙", true) { onMicTapped() }
+        translateBtn = makePill("CC", false) { toggleTranslatePanel() }
         emojiBtn = makePill("☺", false) { toggleEmojiPanel() }
         settingsBtn = makePill("⚙", false) {
             commitPendingVoiceText(stopListeningAfter = true)
@@ -184,6 +204,7 @@ class SoftKeyImeService : InputMethodService() {
         }
 
         toolbarRow.addView(micBtn, pillParams(d))
+        toolbarRow.addView(translateBtn, pillParams(d))
         toolbarRow.addView(shieldBadge, pillParams(d))
         toolbarRow.addView(voicePreviewScroll, voicePreviewParams)
         toolbarRow.addView(suggestionScroll, centerParams)
@@ -201,12 +222,32 @@ class SoftKeyImeService : InputMethodService() {
         emojiPanel = buildEmojiPanel(d)
         emojiPanel.visibility = View.GONE
 
+        translatePanel = RealtimeTranslatePanelView(
+            context = this,
+            prefs = prefs,
+            onBackToKeyboard = { closeTranslatePanel() },
+            onSelectSourceLang = { code -> translateController.setSourceLang(code) },
+            onSelectAudioSource = { src -> translateController.setAudioSource(src) },
+            onToggleListen = { translateController.toggleStartStop() },
+            onClearTranscripts = { translateController.clearTranscripts() },
+            onInsertText = {
+                val text = translateController.getFullTranscriptText()
+                if (text.isNotEmpty() && !isPasswordField) {
+                    currentInputConnection?.commitText("$text ", 1)
+                }
+            },
+        ).apply {
+            visibility = View.GONE
+        }
+
         rootLayout.addView(toolbarRow)
         rootLayout.addView(keyboardView)
         rootLayout.addView(emojiPanel)
+        rootLayout.addView(translatePanel)
 
         applyToolbarTheme()
         refreshToolbarDynamic()
+        translatePanel.renderState(translateController.getState())
         return rootLayout
     }
 
@@ -241,9 +282,16 @@ class SoftKeyImeService : InputMethodService() {
                 emojiPanel.visibility = View.GONE
                 keyboardView.visibility = View.VISIBLE
             }
+            if (translatePanelVisible) {
+                closeTranslatePanel()
+            }
         }
 
         keyboardView.reloadSettings()
+        if (::translatePanel.isInitialized) {
+            translateController.refreshState()
+            translatePanel.applyTheme()
+        }
         applyToolbarTheme()
         refreshToolbarDynamic()
         if (!isPasswordField) {
@@ -277,6 +325,9 @@ class SoftKeyImeService : InputMethodService() {
             commitPendingVoiceText(stopListeningAfter = true)
         } else {
             stopLiveSpeech(commitPending = false)
+        }
+        if (::translateController.isInitialized && translatePanelVisible) {
+            translateController.stop()
         }
         if (isPasswordField && enginePtr != 0L) {
             RustBridge.nativeSetContext(enginePtr, 1)
@@ -454,6 +505,9 @@ class SoftKeyImeService : InputMethodService() {
         if (isPasswordField) {
             Toast.makeText(this, "🔒 Không dùng nhập giọng nói trong ô mật khẩu.", Toast.LENGTH_SHORT).show()
             return
+        }
+        if (translatePanelVisible) {
+            closeTranslatePanel()
         }
 
         if (isLiveSpeechActive) {
@@ -1045,10 +1099,52 @@ class SoftKeyImeService : InputMethodService() {
 
     private fun toggleEmojiPanel() {
         if (isPasswordField) return
+        if (translatePanelVisible) {
+            closeTranslatePanel()
+        }
         emojiPanelVisible = !emojiPanelVisible
         emojiPanel.visibility = if (emojiPanelVisible) View.VISIBLE else View.GONE
         keyboardView.visibility = if (emojiPanelVisible) View.GONE else View.VISIBLE
         applyToolbarTheme()
+    }
+
+    private fun toggleTranslatePanel() {
+        if (isPasswordField) {
+            Toast.makeText(this, "🔒 Không dùng ghi lời nói trong ô mật khẩu.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (translatePanelVisible) {
+            closeTranslatePanel()
+            return
+        }
+        commitPendingVoiceText(stopListeningAfter = true)
+        if (emojiPanelVisible) {
+            emojiPanelVisible = false
+            emojiPanel.visibility = View.GONE
+        }
+        translatePanelVisible = true
+        keyboardView.visibility = View.GONE
+        translatePanel.visibility = View.VISIBLE
+        translateController.onPanelOpened()
+        translatePanel.renderState(translateController.getState())
+        applyToolbarTheme()
+        refreshToolbarDynamic()
+    }
+
+    private fun closeTranslatePanel() {
+        if (!translatePanelVisible) return
+        translatePanelVisible = false
+        if (::translatePanel.isInitialized) {
+            translatePanel.visibility = View.GONE
+        }
+        if (::keyboardView.isInitialized) {
+            keyboardView.visibility = View.VISIBLE
+        }
+        if (::translateController.isInitialized) {
+            translateController.onPanelClosed()
+        }
+        applyToolbarTheme()
+        refreshToolbarDynamic()
     }
 
     private fun buildEmojiPanel(d: Float): LinearLayout {
@@ -1118,8 +1214,13 @@ class SoftKeyImeService : InputMethodService() {
         if (::emojiPanel.isInitialized) {
             emojiPanel.setBackgroundColor(pal.boardBg)
         }
+        if (::translatePanel.isInitialized) {
+            translatePanel.applyTheme()
+        }
 
         val topInk = if (pal.isDark) Color.rgb(230, 234, 241) else Color.rgb(40, 44, 50)
+        translateBtn.setTextColor(if (translatePanelVisible) pal.accentText else topInk)
+        translateBtn.background = pillDrawable(if (translatePanelVisible) pal.accent else pal.keyFnBg, 8 * d)
         emojiBtn.setTextColor(if (emojiPanelVisible) pal.accentText else topInk)
         emojiBtn.background = pillDrawable(if (emojiPanelVisible) pal.accent else pal.keyFnBg, 8 * d)
         settingsBtn.setTextColor(topInk)
@@ -1154,8 +1255,9 @@ class SoftKeyImeService : InputMethodService() {
         shieldBadge.text = localizedPasswordShield(activeCode)
         shieldBadge.visibility = if (isPasswordField) View.VISIBLE else View.GONE
         micBtn.visibility = if (isPasswordField) View.GONE else View.VISIBLE
-        // Hide Emoji & Settings buttons while voice preview is active so preview expands to maximum width!
+        // Hide Translate, Emoji & Settings buttons while voice preview is active so preview expands to maximum width!
         val hideRightControls = listening && !isPasswordField
+        translateBtn.visibility = if (hideRightControls || isPasswordField) View.GONE else View.VISIBLE
         emojiBtn.visibility = if (hideRightControls || isPasswordField) View.GONE else View.VISIBLE
         settingsBtn.visibility = if (hideRightControls) View.GONE else View.VISIBLE
 
