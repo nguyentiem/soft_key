@@ -17,7 +17,6 @@ import java.util.zip.GZIPInputStream
 object TinyAsrModelManager {
     private const val HF_BASE = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/"
     private const val VAD_FILE = "silero_vad.onnx"
-    private const val VAD_ASSET = "tinyasr/silero_vad.onnx.gz"
 
     data class PackInfo(
         val packFile: String,
@@ -54,9 +53,9 @@ object TinyAsrModelManager {
         val vadTarget = File(dir, VAD_FILE)
         if (!vadTarget.exists() || vadTarget.length() < 100_000L) {
             try {
-                extractGzipAsset(context, VAD_ASSET, vadTarget)
+                extractBundledAsset(context, VAD_FILE, vadTarget)
             } catch (e: Throwable) {
-                return Result.failure(IllegalStateException("Không giải nén được Silero VAD: ${e.message}", e))
+                return Result.failure(IllegalStateException("Không chuẩn bị được dữ liệu nhận diện giọng nói: ${e.message}", e))
             }
         }
 
@@ -65,9 +64,9 @@ object TinyAsrModelManager {
         if (!modelTarget.exists() || modelTarget.length() < 1_000_000L) {
             if (pack.bundledInApk) {
                 try {
-                    extractGzipAsset(context, "tinyasr/${pack.packFile}.gz", modelTarget)
+                    extractBundledAsset(context, pack.packFile, modelTarget)
                 } catch (e: Throwable) {
-                    return Result.failure(IllegalStateException("Không giải nén được gói ${pack.packFile}: ${e.message}", e))
+                    return Result.failure(IllegalStateException("Không chuẩn bị được gói ngôn ngữ: ${e.message}", e))
                 }
             } else {
                 return Result.failure(IllegalStateException("MISSING_MODEL:${pack.packFile}"))
@@ -139,20 +138,51 @@ object TinyAsrModelManager {
         }
     }
 
-    private fun extractGzipAsset(context: Context, assetPath: String, target: File) {
+    /**
+     * Extract a bundled TinyASR asset.
+     * Note: Android AAPT2 automatically gunzips `.gz` assets and strips the `.gz` suffix when packaging APKs,
+     * so we check the plain filename first (`tinyasr/<name>`) and fall back to `tinyasr/<name>.gz`.
+     */
+    private fun extractBundledAsset(context: Context, fileName: String, target: File) {
         val tmp = File(target.parentFile, "${target.name}.tmp")
-        context.applicationContext.assets.open(assetPath).use { raw ->
-            GZIPInputStream(BufferedInputStream(raw, 32 * 1024)).use { gz ->
-                FileOutputStream(tmp).use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = gz.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
+        val assets = context.applicationContext.assets
+        val plainPath = "tinyasr/$fileName"
+        val gzPath = "tinyasr/$fileName.gz"
+
+        val openedPlain = try {
+            assets.open(plainPath)
+        } catch (_: Throwable) {
+            null
+        }
+
+        if (openedPlain != null) {
+            openedPlain.use { raw ->
+                BufferedInputStream(raw, 256 * 1024).use { input ->
+                    FileOutputStream(tmp).use { out ->
+                        val buf = ByteArray(256 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
+            }
+        } else {
+            assets.open(gzPath).use { raw ->
+                GZIPInputStream(BufferedInputStream(raw, 64 * 1024)).use { gz ->
+                    FileOutputStream(tmp).use { out ->
+                        val buf = ByteArray(256 * 1024)
+                        while (true) {
+                            val n = gz.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
                     }
                 }
             }
         }
+
         if (target.exists()) target.delete()
         if (!tmp.renameTo(target)) {
             tmp.delete()

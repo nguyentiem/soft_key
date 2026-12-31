@@ -10,13 +10,17 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.text.InputType
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -25,6 +29,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -51,11 +57,17 @@ class SoftKeyImeService : InputMethodService() {
     private val isRecordingFlag = AtomicBoolean(false)
     private val commitOnStopFlag = AtomicBoolean(false)
     private val voiceSessionSeq = AtomicInteger(0)
+    private val warmupInFlight = AtomicBoolean(false)
     private var voiceThread: Thread? = null
 
-    // Voice preview buffer + silence auto-commit + 60s idle RAM unload
+    // Voice preview buffer + silence auto-commit + 180s idle RAM unload
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingVoiceText: String = ""
+    private var voiceNoticeText: String = ""
+    private val clearNoticeRunnable = Runnable {
+        voiceNoticeText = ""
+        refreshToolbarDynamic()
+    }
     private val silenceCommitRunnable = Runnable {
         finishVoiceSessionAndCommit()
     }
@@ -234,6 +246,30 @@ class SoftKeyImeService : InputMethodService() {
         keyboardView.reloadSettings()
         applyToolbarTheme()
         refreshToolbarDynamic()
+        if (!isPasswordField) {
+            scheduleBackgroundWarmup()
+        }
+    }
+
+    private fun scheduleBackgroundWarmup() {
+        val langCode = prefs.activeVoiceLang
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        if (!TinyAsrModelManager.isLanguageAvailableOffline(this, langCode)) return
+        if (!warmupInFlight.compareAndSet(false, true)) return
+
+        Thread({
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                val dirRes = TinyAsrModelManager.ensureReadyForLang(this, langCode)
+                if (dirRes.isSuccess) {
+                    RustBridge.nativeAsrWarmup(dirRes.getOrThrow().absolutePath, langCode)
+                    mainHandler.post { scheduleIdleUnload() }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                warmupInFlight.set(false)
+            }
+        }, "softkey-tinyasr-warmup").start()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -263,7 +299,8 @@ class SoftKeyImeService : InputMethodService() {
 
     private fun syncPrefsToRust() {
         if (enginePtr == 0L) return
-        RustBridge.nativeSetInputMethod(enginePtr, prefs.inputMethod)
+        val effectiveIme = if (prefs.activeVoiceLang == "vi") prefs.inputMethod else 3 // Plain when non-Vietnamese
+        RustBridge.nativeSetInputMethod(enginePtr, effectiveIme)
         RustBridge.nativeSetConfigFlags(
             enginePtr,
             prefs.autocorrect,
@@ -402,10 +439,13 @@ class SoftKeyImeService : InputMethodService() {
     private fun onQuickSwitchLanguage() {
         val next = RustBridge.nativeSwitchNextVoiceLang(enginePtr)
         prefs.activeVoiceLang = next
-        // If user switched to English/other Latin language, keep Spacebar showing active language cleanly
+        val effectiveIme = if (next == "vi") prefs.inputMethod else 3 // Plain when non-Vietnamese
+        RustBridge.nativeSetInputMethod(enginePtr, effectiveIme)
         if (isLiveSpeechActive) {
             commitPendingVoiceText(stopListeningAfter = false)
             startLiveSpeech()
+        } else if (!isPasswordField) {
+            scheduleBackgroundWarmup()
         }
         refreshToolbarDynamic()
     }
@@ -423,11 +463,16 @@ class SoftKeyImeService : InputMethodService() {
 
         val hasAudioPerm = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (!hasAudioPerm) {
-            Toast.makeText(
-                this,
-                "Cần cấp quyền Micro trong Cài đặt → Giọng nói để dùng TinyASR offline.",
-                Toast.LENGTH_LONG,
-            ).show()
+            val intent = Intent(this, SettingsActivity::class.java).apply {
+                setClassName(packageName, SettingsActivity::class.java.name)
+                putExtra(SettingsActivity.EXTRA_REQUEST_MIC_PERMISSION, true)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP,
+                )
+            }
+            startActivity(intent)
             return
         }
 
@@ -443,27 +488,241 @@ class SoftKeyImeService : InputMethodService() {
             .firstOrNull { it.first == langCode }?.second ?: langCode.uppercase()
 
         if (!TinyAsrModelManager.isLanguageAvailableOffline(this, langCode)) {
-            Toast.makeText(
-                this,
-                "Chưa tải gói offline TinyASR cho $langName. Vào ⚙ Cài đặt → Giọng nói để tải.",
-                Toast.LENGTH_LONG,
-            ).show()
-            refreshToolbarDynamic()
+            downloadVoicePackAndStart(langCode, langName)
             return
         }
+
+        mainHandler.removeCallbacks(clearNoticeRunnable)
+        voiceNoticeText = ""
 
         val sessionId = voiceSessionSeq.incrementAndGet()
         isLiveSpeechActive = true
         isRecordingFlag.set(true)
         commitOnStopFlag.set(false)
         pendingVoiceText = ""
-        updateVoicePreview("● Đang khởi động TinyASR...")
+        updateVoicePreview(localizedListening(langCode, langName))
         refreshToolbarDynamic()
 
-        val worker = Thread({
+        // Lock-free decoupled producer-consumer queue: 250 * 40ms = 10 seconds safety buffer.
+        // Audio capture starts IMMEDIATELY even if model is still warming up — 0 ms of speech lost!
+        val pcmQueue = ArrayBlockingQueue<ShortArray>(250)
+        val captureDone = AtomicBoolean(false)
+
+        val captureThread = Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             var recorder: AudioRecord? = null
+            var btRouted = false
+            var btScoLegacy = false
+            var prevAudioMode: Int? = null
+            try {
+                // Smart input routing by active device priority:
+                // 1) Wired / USB headset WITH mic (zero latency, full bandwidth)
+                // 2) Bluetooth headset WITH mic (BLE Headset / SCO HFP)
+                // 3) Phone's built-in mic (automatic fallback if speaker / headphone has no mic)
+                var preferredInput: AudioDeviceInfo? = null
+                if (audioManager != null) {
+                    val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                    val wiredMic = inputs.firstOrNull { dev ->
+                        dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            dev.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                    }
+                    val btMic = inputs.firstOrNull { dev ->
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET) ||
+                            dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                    }
+                    val builtInMic = inputs.firstOrNull { dev ->
+                        dev.type == AudioDeviceInfo.TYPE_BUILTIN_MIC
+                    }
+
+                    if (wiredMic != null) {
+                        preferredInput = wiredMic
+                        Log.i("SoftKeyVoice", "Audio route: Wired/USB headset mic (${wiredMic.productName})")
+                    } else if (btMic != null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            val btComm = audioManager.availableCommunicationDevices.firstOrNull { dev ->
+                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET) ||
+                                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            }
+                            if (btComm != null) {
+                                // Android 12/13 AudioPolicyManager requires MODE_IN_COMMUNICATION
+                                // so AudioRecord actually routes input from Bluetooth SCO instead of built-in mic!
+                                prevAudioMode = audioManager.mode
+                                try {
+                                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                                } catch (e: Throwable) {
+                                    Log.w("SoftKeyVoice", "setMode(MODE_IN_COMMUNICATION) failed: ${e.message}")
+                                }
+                                btRouted = try {
+                                    audioManager.setCommunicationDevice(btComm)
+                                } catch (e: Throwable) {
+                                    Log.w("SoftKeyVoice", "setCommunicationDevice failed: ${e.message}")
+                                    false
+                                }
+                                if (btRouted) {
+                                    preferredInput = btMic
+                                    Log.i("SoftKeyVoice", "Audio route: Requesting Bluetooth mic (${btComm.productName})")
+                                    // Wait until Bluetooth SCO/BLE link is actually active (usually ~250-450ms)
+                                    val deadline = System.currentTimeMillis() + 900L
+                                    while (System.currentTimeMillis() < deadline &&
+                                        isRecordingFlag.get() &&
+                                        voiceSessionSeq.get() == sessionId
+                                    ) {
+                                        val activeDev = audioManager.communicationDevice
+                                        val isScoReady = activeDev?.id == btComm.id && (
+                                            btComm.type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                                @Suppress("DEPRECATION") audioManager.isBluetoothScoOn
+                                            )
+                                        if (isScoReady) break
+                                        try {
+                                            Thread.sleep(25)
+                                        } catch (_: InterruptedException) {
+                                            break
+                                        }
+                                    }
+                                    try {
+                                        Thread.sleep(60)
+                                    } catch (_: InterruptedException) {
+                                    }
+                                }
+                            }
+                        } else {
+                            try {
+                                prevAudioMode = audioManager.mode
+                                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                                @Suppress("DEPRECATION")
+                                audioManager.startBluetoothSco()
+                                @Suppress("DEPRECATION")
+                                audioManager.isBluetoothScoOn = true
+                                btScoLegacy = true
+                                btRouted = true
+                                preferredInput = btMic
+                                Log.i("SoftKeyVoice", "Audio route: Bluetooth SCO mic (${btMic.productName})")
+                                Thread.sleep(200)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        // Fallback to built-in mic if Bluetooth SCO link failed to open
+                        if (!btRouted) {
+                            preferredInput = builtInMic
+                            Log.i("SoftKeyVoice", "Audio route: Fallback to phone built-in mic")
+                        }
+                    } else {
+                        // Connected speaker / headphone has no mic, or no external audio device -> use phone mic
+                        preferredInput = builtInMic
+                        Log.i("SoftKeyVoice", "Audio route: Phone built-in mic")
+                    }
+                }
+
+                val sampleRate = 16000
+                val minBuf = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                ).coerceAtLeast(3200)
+                // Generous 1-second hardware ring buffer (32,000 bytes at 16 kHz 16-bit mono)
+                val bufBytes = maxOf(minBuf * 4, 32_000)
+
+                var rec = createAudioRecorder(sampleRate, bufBytes, preferBluetooth = btRouted)
+                // If Bluetooth AudioRecord failed to initialize, gracefully fall back to built-in phone mic
+                if ((rec == null || rec.state != AudioRecord.STATE_INITIALIZED) && btRouted) {
+                    if (audioManager != null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            try {
+                                audioManager.clearCommunicationDevice()
+                            } catch (_: Throwable) {
+                            }
+                        } else if (btScoLegacy) {
+                            try {
+                                @Suppress("DEPRECATION")
+                                audioManager.isBluetoothScoOn = false
+                                @Suppress("DEPRECATION")
+                                audioManager.stopBluetoothSco()
+                            } catch (_: Throwable) {
+                            }
+                            btScoLegacy = false
+                        }
+                    }
+                    btRouted = false
+                    preferredInput = audioManager?.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                        ?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+                    rec = createAudioRecorder(sampleRate, bufBytes, preferBluetooth = false)
+                }
+
+                if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                    postVoiceError(sessionId, "Không thể mở Micro trên thiết bị.")
+                    return@Thread
+                }
+                if (preferredInput != null) {
+                    rec.setPreferredDevice(preferredInput)
+                }
+                recorder = rec
+                rec.startRecording()
+                val actualDev = rec.routedDevice
+                Log.i(
+                    "SoftKeyVoice",
+                    "AudioRecord started: routed=${actualDev?.productName} (type=${actualDev?.type}), mode=${audioManager?.mode}",
+                )
+
+                // 40 ms chunks = 640 samples, matching TinyASR's exact internal VAD/frame unit (FR = 640)
+                val frameSize = 640
+                while (isRecordingFlag.get() && voiceSessionSeq.get() == sessionId) {
+                    val frame = ShortArray(frameSize)
+                    val read = rec.read(frame, 0, frameSize)
+                    if (read > 0) {
+                        val payload = if (read == frameSize) frame else frame.copyOf(read)
+                        if (!pcmQueue.offer(payload)) {
+                            pcmQueue.poll()
+                            pcmQueue.offer(payload)
+                        }
+                    } else if (read < 0) {
+                        Log.e("SoftKeyVoice", "AudioRecord.read error: $read")
+                        break
+                    }
+                }
+            } catch (e: Throwable) {
+                postVoiceError(sessionId, e.message ?: "Lỗi thu âm Micro")
+            } finally {
+                try {
+                    recorder?.stop()
+                } catch (_: Throwable) {
+                }
+                try {
+                    recorder?.release()
+                } catch (_: Throwable) {
+                }
+                if (audioManager != null) {
+                    if (btRouted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        try {
+                            audioManager.clearCommunicationDevice()
+                        } catch (_: Throwable) {
+                        }
+                    } else if (btScoLegacy) {
+                        try {
+                            @Suppress("DEPRECATION")
+                            audioManager.isBluetoothScoOn = false
+                            @Suppress("DEPRECATION")
+                            audioManager.stopBluetoothSco()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    prevAudioMode?.let { prev ->
+                        try {
+                            audioManager.mode = prev
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                captureDone.set(true)
+            }
+        }, "softkey-audio-capture")
+
+        val inferWorker = Thread({
             var lastEmitted = ""
             try {
+                val t0 = System.currentTimeMillis()
                 val dirResult = TinyAsrModelManager.ensureReadyForLang(this, langCode)
                 if (dirResult.isFailure) {
                     val msg = dirResult.exceptionOrNull()?.message ?: "Lỗi gói model offline"
@@ -473,6 +732,7 @@ class SoftKeyImeService : InputMethodService() {
                 val modelDir = dirResult.getOrThrow()
 
                 val startResp = RustBridge.nativeAsrStart(modelDir.absolutePath, langCode)
+                Log.i("SoftKeyVoice", "nativeAsrStart(lang=$langCode) -> $startResp in ${System.currentTimeMillis() - t0}ms")
                 if (startResp != "OK") {
                     postVoiceError(sessionId, startResp.removePrefix("ERR|"))
                     return@Thread
@@ -483,57 +743,40 @@ class SoftKeyImeService : InputMethodService() {
                     return@Thread
                 }
 
-                val sampleRate = 16000
-                val minBuf = AudioRecord.getMinBufferSize(
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                ).coerceAtLeast(3200)
-                val bufBytes = (minBuf * 2).coerceAtLeast(6400)
+                // Reusable batch buffer: coalesces queued 40ms frames up to 400ms (6400 samples) per JNI call
+                val batchCap = 6400
+                val batch = ShortArray(batchCap)
 
-                val rec = createAudioRecorder(sampleRate, bufBytes)
-                if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
-                    RustBridge.nativeAsrCancel()
-                    postVoiceError(sessionId, "Không thể mở Micro trên thiết bị.")
-                    return@Thread
-                }
-                recorder = rec
-                rec.startRecording()
+                while ((isRecordingFlag.get() || !captureDone.get() || pcmQueue.isNotEmpty()) &&
+                    voiceSessionSeq.get() == sessionId
+                ) {
+                    val first = pcmQueue.poll(40, TimeUnit.MILLISECONDS) ?: continue
+                    var total = 0
+                    val copyFirst = first.size.coerceAtMost(batchCap)
+                    System.arraycopy(first, 0, batch, 0, copyFirst)
+                    total += copyFirst
 
-                mainHandler.post {
-                    if (voiceSessionSeq.get() == sessionId && isLiveSpeechActive) {
-                        updateVoicePreview("● Đang nghe ($langName)...")
-                        refreshToolbarDynamic()
+                    // Drain any additional pending chunks without blocking to keep latency ultra-low
+                    while (total < batchCap) {
+                        val next = pcmQueue.peek() ?: break
+                        if (total + next.size > batchCap) break
+                        pcmQueue.poll()
+                        System.arraycopy(next, 0, batch, total, next.size)
+                        total += next.size
                     }
-                }
 
-                // 100 ms chunks at 16 kHz mono = 1600 i16 samples
-                val chunk = ShortArray(1600)
-                while (isRecordingFlag.get() && voiceSessionSeq.get() == sessionId) {
-                    val read = rec.read(chunk, 0, chunk.size)
-                    if (read > 0) {
-                        val live = RustBridge.nativeAsrPushPcm(chunk, read).trim()
-                        if (live.isNotEmpty() && live != lastEmitted) {
-                            lastEmitted = live
-                            mainHandler.post {
-                                if (voiceSessionSeq.get() == sessionId && isLiveSpeechActive) {
-                                    pendingVoiceText = live
-                                    updateVoicePreview("● $live")
-                                    scheduleSilenceCommit()
-                                }
+                    val live = RustBridge.nativeAsrPushPcm(batch, total).trim()
+                    if (live.isNotEmpty() && live != lastEmitted) {
+                        lastEmitted = live
+                        mainHandler.post {
+                            if (voiceSessionSeq.get() == sessionId && isLiveSpeechActive) {
+                                pendingVoiceText = live
+                                updateVoicePreview("● $live")
+                                scheduleSilenceCommit()
                             }
                         }
-                    } else if (read < 0) {
-                        break
                     }
                 }
-
-                try {
-                    rec.stop()
-                } catch (_: Throwable) {
-                }
-                rec.release()
-                recorder = null
 
                 if (commitOnStopFlag.getAndSet(false)) {
                     val finalized = RustBridge.nativeAsrFinish().trim().ifEmpty { lastEmitted }
@@ -560,28 +803,34 @@ class SoftKeyImeService : InputMethodService() {
                     }
                 }
             } catch (e: Throwable) {
-                try {
-                    recorder?.stop()
-                } catch (_: Throwable) {
-                }
-                try {
-                    recorder?.release()
-                } catch (_: Throwable) {
-                }
                 RustBridge.nativeAsrCancel()
                 postVoiceError(sessionId, e.message ?: "Lỗi nhận diện giọng nói offline")
             }
-        }, "softkey-tinyasr-audio")
-        voiceThread = worker
-        worker.start()
+        }, "softkey-tinyasr-infer")
+
+        voiceThread = inferWorker
+        captureThread.start()
+        inferWorker.start()
     }
 
     @Suppress("MissingPermission")
-    private fun createAudioRecorder(sampleRate: Int, bufferBytes: Int): AudioRecord? {
-        val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC,
-        )
+    private fun createAudioRecorder(
+        sampleRate: Int,
+        bufferBytes: Int,
+        preferBluetooth: Boolean = false,
+    ): AudioRecord? {
+        val sources = if (preferBluetooth) {
+            intArrayOf(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC,
+            )
+        } else {
+            intArrayOf(
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            )
+        }
         for (src in sources) {
             try {
                 val rec = AudioRecord(
@@ -601,15 +850,53 @@ class SoftKeyImeService : InputMethodService() {
         return null
     }
 
+    private fun downloadVoicePackAndStart(langCode: String, langName: String) {
+        val sessionId = voiceSessionSeq.incrementAndGet()
+        mainHandler.removeCallbacks(clearNoticeRunnable)
+        voiceNoticeText = ""
+        isLiveSpeechActive = true
+        isRecordingFlag.set(false)
+        commitOnStopFlag.set(false)
+        pendingVoiceText = ""
+        updateVoicePreview(localizedDownloading(langCode, langName, 0))
+        refreshToolbarDynamic()
+
+        Thread({
+            val res = TinyAsrModelManager.downloadPack(this, langCode) { pct ->
+                mainHandler.post {
+                    if (voiceSessionSeq.get() == sessionId && isLiveSpeechActive) {
+                        updateVoicePreview(localizedDownloading(langCode, langName, pct))
+                    }
+                }
+            }
+            mainHandler.post {
+                if (voiceSessionSeq.get() != sessionId || !isLiveSpeechActive) return@post
+                if (res.isSuccess) {
+                    if (prefs.activeVoiceLang == langCode) {
+                        startLiveSpeech()
+                    } else {
+                        isLiveSpeechActive = false
+                        refreshToolbarDynamic()
+                    }
+                } else {
+                    postVoiceError(sessionId, localizedDownloadFailed(langCode, langName))
+                }
+            }
+        }, "softkey-voice-download").start()
+    }
+
     private fun postVoiceError(sessionId: Int, message: String) {
+        Log.e("SoftKeyVoice", "Voice error: $message")
         mainHandler.post {
             if (voiceSessionSeq.get() == sessionId) {
                 isLiveSpeechActive = false
                 isRecordingFlag.set(false)
                 pendingVoiceText = ""
-                refreshToolbarDynamic()
             }
-            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            voiceNoticeText = "⚠ $message"
+            mainHandler.removeCallbacks(clearNoticeRunnable)
+            mainHandler.postDelayed(clearNoticeRunnable, 3500L)
+            refreshToolbarDynamic()
         }
     }
 
@@ -620,7 +907,7 @@ class SoftKeyImeService : InputMethodService() {
 
     private fun scheduleIdleUnload() {
         mainHandler.removeCallbacks(idleUnloadRunnable)
-        mainHandler.postDelayed(idleUnloadRunnable, 60_000L)
+        mainHandler.postDelayed(idleUnloadRunnable, 180_000L)
     }
 
     /** Graceful stop triggered by Stop button or silence timeout: runs TinyASR full-context finish() and commits. */
@@ -629,10 +916,75 @@ class SoftKeyImeService : InputMethodService() {
         if (isRecordingFlag.get()) {
             commitOnStopFlag.set(true)
             isRecordingFlag.set(false)
-            updateVoicePreview("● Đang hoàn tất...")
+            updateVoicePreview(localizedFinalizing(prefs.activeVoiceLang))
         } else {
             commitPendingVoiceText(stopListeningAfter = true)
         }
+    }
+
+    private fun localizedListening(code: String, langName: String): String = when (code) {
+        "vi" -> "● Đang nghe ($langName)..."
+        "en" -> "● Listening ($langName)..."
+        "ja" -> "● 聞き取り中 ($langName)..."
+        "ko" -> "● 듣는 중 ($langName)..."
+        "zh" -> "● 正在聆听 ($langName)..."
+        "fr" -> "● Écoute ($langName)..."
+        "de" -> "● Zuhören ($langName)..."
+        "es" -> "● Escuchando ($langName)..."
+        "th" -> "● กำลังฟัง ($langName)..."
+        else -> "● Listening ($langName)..."
+    }
+
+    private fun localizedFinalizing(code: String): String = when (code) {
+        "vi" -> "● Đang hoàn tất..."
+        "en" -> "● Finalizing..."
+        "ja" -> "● 処理中..."
+        "ko" -> "● 마무리 중..."
+        "zh" -> "● 正在完成..."
+        "fr" -> "● Finalisation..."
+        "de" -> "● Abschließen..."
+        "es" -> "● Finalizando..."
+        "th" -> "● กำลังประมวลผล..."
+        else -> "● Finalizing..."
+    }
+
+    private fun localizedDownloading(code: String, langName: String, pct: Int): String = when (code) {
+        "vi" -> "⬇ Đang tải gói $langName ($pct%)..."
+        "en" -> "⬇ Downloading $langName ($pct%)..."
+        "ja" -> "⬇ $langName をダウンロード中 ($pct%)..."
+        "ko" -> "⬇ $langName 다운로드 중 ($pct%)..."
+        "zh" -> "⬇ 正在下载 $langName ($pct%)..."
+        "fr" -> "⬇ Téléchargement $langName ($pct%)..."
+        "de" -> "⬇ Lade $langName ($pct%)..."
+        "es" -> "⬇ Descargando $langName ($pct%)..."
+        "th" -> "⬇ กำลังดาวน์โหลด $langName ($pct%)..."
+        else -> "⬇ Downloading $langName ($pct%)..."
+    }
+
+    private fun localizedDownloadFailed(code: String, langName: String): String = when (code) {
+        "vi" -> "Không tải được gói $langName. Kiểm tra mạng."
+        "en" -> "Could not download $langName. Check connection."
+        "ja" -> "$langName をダウンロードできませんでした。"
+        "ko" -> "$langName 다운로드 실패. 네트워크를 확인하세요."
+        "zh" -> "无法下载 $langName，请检查网络。"
+        "fr" -> "Échec du téléchargement ($langName)."
+        "de" -> "Download fehlgeschlagen ($langName)."
+        "es" -> "No se pudo descargar $langName."
+        "th" -> "ดาวน์โหลด $langName ไม่สำเร็จ"
+        else -> "Could not download $langName."
+    }
+
+    private fun localizedPasswordShield(code: String): String = when (code) {
+        "vi" -> "🔒 Không lưu mật khẩu"
+        "en" -> "🔒 Passwords never saved"
+        "ja" -> "🔒 パスワードは保存されません"
+        "ko" -> "🔒 비밀번호는 저장되지 않습니다"
+        "zh" -> "🔒 绝不保存密码"
+        "fr" -> "🔒 Mots de passe jamais enregistrés"
+        "de" -> "🔒 Passwörter nie gespeichert"
+        "es" -> "🔒 Contraseñas nunca guardadas"
+        "th" -> "🔒 ไม่บันทึกรหัสผ่าน"
+        else -> "🔒 Passwords never saved"
     }
 
     /** Immediate commit used when user taps preview, switches field, or starts typing a key. */
@@ -799,6 +1151,7 @@ class SoftKeyImeService : InputMethodService() {
         )
         micBtn.setTextColor(if (listening) Color.WHITE else pal.accentText)
 
+        shieldBadge.text = localizedPasswordShield(activeCode)
         shieldBadge.visibility = if (isPasswordField) View.VISIBLE else View.GONE
         micBtn.visibility = if (isPasswordField) View.GONE else View.VISIBLE
         // Hide Emoji & Settings buttons while voice preview is active so preview expands to maximum width!
@@ -812,6 +1165,13 @@ class SoftKeyImeService : InputMethodService() {
             if (pendingVoiceText.isNotEmpty()) {
                 updateVoicePreview("● $pendingVoiceText")
             }
+            return
+        }
+
+        if (voiceNoticeText.isNotEmpty() && !isPasswordField) {
+            voicePreviewScroll.visibility = View.VISIBLE
+            suggestionScroll.visibility = View.GONE
+            updateVoicePreview(voiceNoticeText)
             return
         }
 

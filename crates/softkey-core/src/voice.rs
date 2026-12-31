@@ -84,6 +84,43 @@ impl NativeTinyAsrEngine {
         self.worker.is_some()
     }
 
+    /// Preload the `.tzf` model pack and `silero_vad.onnx` into RAM without starting a mic session.
+    /// Eliminates cold-start latency when the user taps the Mic button.
+    pub fn warmup(&mut self, model_dir: &Path, pack_file: &str) -> Result<(), String> {
+        self.ensure_models_loaded(model_dir, pack_file).map(|_| ())
+    }
+
+    fn ensure_models_loaded(
+        &mut self,
+        model_dir: &Path,
+        pack_file: &str,
+    ) -> Result<Arc<tinyasr::Models>, String> {
+        if let Some((loaded_name, m)) = &self.loaded_pack {
+            if loaded_name == pack_file {
+                return Ok(Arc::clone(m));
+            }
+        }
+        let asr_path = model_dir.join(pack_file);
+        let vad_path = model_dir.join("silero_vad.onnx");
+        if !asr_path.exists() {
+            return Err(format!("MISSING_MODEL:{pack_file}"));
+        }
+        if !vad_path.exists() {
+            return Err("MISSING_VAD:silero_vad.onnx".to_string());
+        }
+        let mut loaded = tinyasr::Models::load_file(&asr_path, &vad_path)
+            .map_err(|e| format!("TinyASR load error: {e}"))?;
+        // Optimal for mobile big.LITTLE SoCs: 2..=4 threads keep work on Big/Prime cores
+        // without stalling on slower Little cores.
+        let threads = thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
+        loaded.set_threads(threads);
+        let arc = Arc::new(loaded);
+        self.loaded_pack = Some((pack_file.to_string(), Arc::clone(&arc)));
+        Ok(arc)
+    }
+
     /// Ensure the `.tzf` model pack and `silero_vad.onnx` are loaded, then start a live streaming session.
     pub fn start_session(
         &mut self,
@@ -93,28 +130,7 @@ impl NativeTinyAsrEngine {
     ) -> Result<(), String> {
         self.cancel_session();
 
-        let models = match &self.loaded_pack {
-            Some((loaded_name, m)) if loaded_name == pack_file => Arc::clone(m),
-            _ => {
-                let asr_path = model_dir.join(pack_file);
-                let vad_path = model_dir.join("silero_vad.onnx");
-                if !asr_path.exists() {
-                    return Err(format!("MISSING_MODEL:{pack_file}"));
-                }
-                if !vad_path.exists() {
-                    return Err("MISSING_VAD:silero_vad.onnx".to_string());
-                }
-                let mut loaded = tinyasr::Models::load_file(&asr_path, &vad_path)
-                    .map_err(|e| format!("TinyASR load error: {e}"))?;
-                let threads = thread::available_parallelism()
-                    .map(|n| n.get().clamp(2, 4))
-                    .unwrap_or(2);
-                loaded.set_threads(threads);
-                let arc = Arc::new(loaded);
-                self.loaded_pack = Some((pack_file.to_string(), Arc::clone(&arc)));
-                arc
-            }
-        };
+        let models = self.ensure_models_loaded(model_dir, pack_file)?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<AsrCmd>();
         let (rep_tx, rep_rx) = mpsc::channel::<AsrReply>();
@@ -124,7 +140,10 @@ impl NativeTinyAsrEngine {
         let join = thread::Builder::new()
             .name("tinyasr-worker".to_string())
             .spawn(move || {
+                let clock_origin = Instant::now();
                 let opts = tinyasr::Options {
+                    // Real monotonic clock lets TinyASR dynamically pace re-decodes to actual CPU speed.
+                    clock: Some(Box::new(move || clock_origin.elapsed().as_secs_f64())),
                     low_cpu: true,
                     beam: 2,
                     ..Default::default()
@@ -143,15 +162,26 @@ impl NativeTinyAsrEngine {
                 let mut committed: Vec<tinyasr::Word> = Vec::new();
                 let mut open_words: Vec<tinyasr::Word> = Vec::new();
                 let mut tail_words: Vec<tinyasr::Word> = Vec::new();
+                let mut cached_text = String::new();
+                let mut batch: Vec<f32> = Vec::with_capacity(6400);
 
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         AsrCmd::Push(pcm) => {
-                            for ev in session.push(&pcm) {
+                            batch.clear();
+                            batch.extend_from_slice(&pcm);
+                            let mut changed = false;
+                            for ev in session.push(&batch) {
+                                if !matches!(ev, tinyasr::Event::Eou { .. }) {
+                                    changed = true;
+                                }
                                 apply_event(ev, &mut committed, &mut open_words, &mut tail_words);
                             }
-                            let text = format_all_words(&committed, &open_words, &tail_words);
-                            if rep_tx.send(AsrReply::Live(text)).is_err() {
+                            if changed {
+                                cached_text =
+                                    format_all_words(&committed, &open_words, &tail_words);
+                            }
+                            if rep_tx.send(AsrReply::Live(cached_text.clone())).is_err() {
                                 break;
                             }
                         }
@@ -192,8 +222,10 @@ impl NativeTinyAsrEngine {
 
     /// Push 16 kHz mono signed 16-bit PCM samples and get the latest live transcription.
     pub fn push_pcm_i16(&mut self, samples: &[i16]) -> Option<String> {
+        const INV_I16_SCALE: f32 = 1.0 / 32768.0;
         let worker = self.worker.as_mut()?;
-        let pcm: Vec<f32> = samples.iter().map(|&s| (s as f32) / 32768.0).collect();
+        let mut pcm = Vec::with_capacity(samples.len());
+        pcm.extend(samples.iter().map(|&s| (s as f32) * INV_I16_SCALE));
         if worker.tx.send(AsrCmd::Push(pcm)).is_err() {
             return None;
         }

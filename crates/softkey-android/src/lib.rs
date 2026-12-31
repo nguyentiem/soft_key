@@ -13,6 +13,11 @@ fn asr_engine() -> &'static Mutex<NativeTinyAsrEngine> {
     ENGINE.get_or_init(|| Mutex::new(NativeTinyAsrEngine::default()))
 }
 
+fn asr_pcm_scratch() -> &'static Mutex<Vec<i16>> {
+    static SCRATCH: OnceLock<Mutex<Vec<i16>>> = OnceLock::new();
+    SCRATCH.get_or_init(|| Mutex::new(Vec::with_capacity(6400)))
+}
+
 fn engine_mut<'a>(ptr: jlong) -> Option<&'a mut KeyboardEngine> {
     if ptr == 0 {
         None
@@ -412,6 +417,32 @@ pub extern "system" fn Java_com_softkey_ime_RustBridge_nativeClearPrivacyData(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_softkey_ime_RustBridge_nativeAsrWarmup(
+    mut env: JNIEnv,
+    _class: JClass,
+    model_dir: JString,
+    lang_code: JString,
+) -> jstring {
+    let dir: String = match env.get_string(&model_dir) {
+        Ok(s) => s.into(),
+        Err(_) => return to_jstring(&mut env, "ERR|Invalid modelDir"),
+    };
+    let lang: String = match env.get_string(&lang_code) {
+        Ok(s) => s.into(),
+        Err(_) => return to_jstring(&mut env, "ERR|Invalid langCode"),
+    };
+    let pack = tinyasr_pack_for_lang(&lang);
+    let resp = match asr_engine().lock() {
+        Ok(mut asr) => match asr.warmup(Path::new(&dir), pack) {
+            Ok(()) => "OK".to_string(),
+            Err(e) => format!("ERR|{e}"),
+        },
+        Err(_) => "ERR|ASR lock poisoned".to_string(),
+    };
+    to_jstring(&mut env, &resp)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_softkey_ime_RustBridge_nativeAsrStart(
     mut env: JNIEnv,
     _class: JClass,
@@ -448,12 +479,21 @@ pub extern "system" fn Java_com_softkey_ime_RustBridge_nativeAsrPushPcm(
     if n == 0 {
         return to_jstring(&mut env, "");
     }
-    let mut buf = vec![0i16; n];
-    if env.get_short_array_region(&samples, 0, &mut buf).is_err() {
+    let mut scratch = match asr_pcm_scratch().lock() {
+        Ok(g) => g,
+        Err(_) => return to_jstring(&mut env, ""),
+    };
+    if scratch.len() < n {
+        scratch.resize(n, 0);
+    }
+    if env
+        .get_short_array_region(&samples, 0, &mut scratch[..n])
+        .is_err()
+    {
         return to_jstring(&mut env, "");
     }
     let text = match asr_engine().lock() {
-        Ok(mut asr) => asr.push_pcm_i16(&buf).unwrap_or_default(),
+        Ok(mut asr) => asr.push_pcm_i16(&scratch[..n]).unwrap_or_default(),
         Err(_) => String::new(),
     };
     to_jstring(&mut env, &text)

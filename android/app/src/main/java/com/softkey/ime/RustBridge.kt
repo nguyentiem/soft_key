@@ -33,6 +33,7 @@ object RustBridge {
     external fun nativeClearPrivacyData(ptr: Long)
 
     // Real 100% offline TinyASR streaming JNI bridge
+    external fun nativeAsrWarmup(modelDir: String, langCode: String): String
     external fun nativeAsrStart(modelDir: String, langCode: String): String
     external fun nativeAsrPushPcm(samples: ShortArray, count: Int): String
     external fun nativeAsrFinish(): String

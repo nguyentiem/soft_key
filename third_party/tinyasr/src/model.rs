@@ -24,7 +24,7 @@ use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm_attn_qk, g
 enum Source<'a> {
     Bytes(&'a [u8]),
     #[cfg(feature = "std")]
-    File(std::fs::File),
+    File(std::io::BufReader<std::fs::File>),
 }
 
 impl<'a> Source<'a> {
@@ -263,7 +263,7 @@ impl<'a> Cursor<'a> {
         match self {
             Cursor::Bytes(b, _) => Source::Bytes(b),
             #[cfg(feature = "std")]
-            Cursor::File(r, _, _) => Source::File(r.into_inner()),
+            Cursor::File(r, _, _) => Source::File(r),
         }
     }
 }

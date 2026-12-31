@@ -30,6 +30,10 @@ import kotlin.math.abs
 
 class SettingsActivity : Activity() {
 
+    companion object {
+        const val EXTRA_REQUEST_MIC_PERMISSION = "com.softkey.ime.EXTRA_REQUEST_MIC_PERMISSION"
+    }
+
     private enum class Page(val title: String, val subtitle: String) {
         Home("SoftKey", "Bàn phím mềm văn phòng tối giản"),
         Style("Phong cách phím", "Chủ đề, ảnh nền, hiệu ứng và kích thước"),
@@ -69,13 +73,36 @@ class SettingsActivity : Activity() {
 
     private val REQ_PICK_IMAGE = 1001
     private val REQ_AUDIO_PERM = 1002
+    private var returnAfterMicGrant: Boolean = false
     private var downloadingPackCode: String? = null
     private var downloadingPercent: Int = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = SoftKeyPrefs(this)
+        handleActionIntent(intent)
         render()
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleActionIntent(intent)
+        render()
+    }
+
+    private fun handleActionIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_REQUEST_MIC_PERMISSION, false) == true) {
+            intent.removeExtra(EXTRA_REQUEST_MIC_PERMISSION)
+            currentPage = Page.Voice
+            savedScrollY = 0
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                returnAfterMicGrant = true
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO_PERM)
+            } else {
+                returnAfterMicGrant = false
+            }
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -849,10 +876,10 @@ class SettingsActivity : Activity() {
         })
         body.addView(silenceCard)
 
-        body.addView(subFieldTitle("Danh sách ngôn ngữ TinyASR (Offline)", d))
+        body.addView(subFieldTitle("Danh sách ngôn ngữ giọng nói", d))
         val langCard = sectionCard(d, padV = 12)
         langCard.addView(TextView(this).apply {
-            text = "Nhận diện giọng nói chạy 100% cục bộ bằng TinyASR, không cần Internet và không dùng Google. Tiếng Việt được tích hợp sẵn; các ngôn ngữ khác chỉ cần tải 1 lần."
+            text = "Nhận diện giọng nói hoạt động trực tiếp trên thiết bị, không cần Internet. Tiếng Việt được tích hợp sẵn; các ngôn ngữ khác chỉ cần tải 1 lần."
             textSize = 13.5f
             typeface = fontRegular
             setTextColor(appTextSecondary)
@@ -983,7 +1010,7 @@ class SettingsActivity : Activity() {
         val card = sectionCard(d, padV = 14)
         listOf(
             "Tuyệt đối không lưu mật khẩu" to "Tự động phát hiện mọi ô nhập mật khẩu từ Android, tắt học từ, tắt gợi ý, tắt lịch sử dán nhanh và xóa sạch bộ nhớ đệm ngay lập tức.",
-            "Lõi Rust siêu nhẹ xử lý cục bộ" to "Toàn bộ bộ gõ, chính tả và bộ lọc an toàn chạy cục bộ trên thiết bị, không gửi dữ liệu gõ phím ra máy chủ.",
+            "Xử lý hoàn toàn trên thiết bị" to "Toàn bộ bộ gõ, chính tả và bộ lọc an toàn chạy cục bộ trên thiết bị, không gửi dữ liệu gõ phím ra máy chủ.",
             "Bảo vệ lịch sử dán nhanh" to "Tôn trọng cờ nhạy cảm Android 13 trở lên và tự động chặn lưu chuỗi có cấu trúc mật khẩu hoặc mã khóa bí mật.",
         ).forEachIndexed { idx, (title, desc) ->
             card.addView(TextView(this).apply {
@@ -1060,6 +1087,27 @@ class SettingsActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_AUDIO_PERM) {
+            val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+            val shouldReturn = returnAfterMicGrant
+            returnAfterMicGrant = false
+            if (granted && shouldReturn) {
+                Toast.makeText(this, "Đã cấp quyền Micro — chạm 🎙 để bắt đầu nói.", Toast.LENGTH_SHORT).show()
+                finish()
+                return
+            }
+            if (!granted && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+                Toast.makeText(
+                    this,
+                    "Vui lòng bật quyền Micro trong Cài đặt ứng dụng → Quyền.",
+                    Toast.LENGTH_LONG,
+                ).show()
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", packageName, null),
+                    ),
+                )
+            }
             render()
         }
     }
