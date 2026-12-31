@@ -1,0 +1,11 @@
+[package]
+name = "softkey-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ultra-lightweight Rust core for SoftKey: Vietnamese IME, spellcheck, TinyASR voice manager, quick-paste clipboard, and zero-password security guard."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tinyasr = { path = "../../third_party/tinyasr", default-features = false, features = ["std"] }
+zeroize = { version = "1", features = ["derive"] }

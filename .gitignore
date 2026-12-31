@@ -1,0 +1,21 @@
+/target/
+**/target/
+
+# Android / Gradle
+android/build/
+android/app/build/
+android/.gradle/
+android/.kotlin/
+android/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+.idea/
+*.iml
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
